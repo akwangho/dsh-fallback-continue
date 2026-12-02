@@ -63,6 +63,19 @@ dsh plugin --profile web add github:akwangho/dsh-fallback-continue
 
 最後重啟 `dsh web` 生效。（若只是本機目錄測試，也可直接複製 `lib/`、`locale/` 與 `package.json` 到 `node_modules/dsh-plugin-fallback-continue/`——少了 `locale/` 的話，「設定 → 外掛」清單會抓不到名稱與說明。）
 
+### DSH Desktop 安裝／更新（重要：GitHub 依賴會被 lockfile 釘住）
+
+`github:` 依賴在 profile 的 `pnpm-lock.yaml` 會固定到**當時的 commit**。一旦 profile 曾安裝舊版，之後每次 `pnpm install` 都會還原那個舊 commit，即使 GitHub `main` 已經修好——這正是「明明修好了，Desktop 又出現 `format v4 message requires a producer-owned source kind`」的原因。手動複製檔案到 `node_modules` 只會撐到下一次 install。
+
+請用 repo 內的腳本更新（會更新 lockfile、驗證安裝版本與 v4 source kind）：
+
+```sh
+node scripts/install-profile.mjs desktop   # 或 npm run install:desktop
+node scripts/install-profile.mjs desktop --check  # 只驗證目前安裝
+```
+
+腳本結束後要**完全結束並重開 DSH Desktop**（host 半部只在啟動時載入）。`DSH_HOME` 可覆寫 `~/.dsh`，`PNPM` 可指定 pnpm 執行檔。
+
 ## 設定如何儲存（volatile Config）
 
 設定**不再**由外掛自建 namespace 存放，而是走 DSH 標準的 plugin Config 機制：
@@ -87,6 +100,7 @@ dsh plugin --profile web add github:akwangho/dsh-fallback-continue
 - `lib/pure.js` — 純函式（intervalFor/normalizeConfig/DEFAULTS/boundaryHasContent 等），無相依、可直接單元測試。
 - `lib/client.js` — Client 半部（右下角倒數、設定卡、等待清單、自我診斷）。
 - `test/host.test.mjs`、`test/controller.test.mjs`、`test/manifest.test.mjs`、`test/client.test.mjs` — 純函式、狀態機、Config schema、manifest 相容性與 Client 半部（浮動視窗）的單元測試（`npm test`）。
+- `scripts/install-profile.mjs` — 更新並驗證某個 DSH profile（預設 `desktop`）的安裝：重新解析 GitHub 依賴、確認版本，並檢查安裝副本的 v4 source kind 與 controller 沒有退回 v3 包裝。
 
 ## DSH 版本相容性
 

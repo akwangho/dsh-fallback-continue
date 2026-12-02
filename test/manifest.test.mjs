@@ -23,7 +23,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -264,4 +264,19 @@ test('the removed settings API is not referenced any more', () => {
     assert.doesNotMatch(src, /installSection/, `${file} still calls the removed settings.installSection`)
     assert.doesNotMatch(src, /settings\.replace\(/, `${file} still calls the removed settings.replace`)
   }
+})
+
+test('the profile install helper exists and is wired into npm scripts', () => {
+  // A github: dependency is pinned in the profile's pnpm-lock.yaml, so an
+  // install that only copies files is silently reverted by the next pnpm
+  // install — the exact way the v4 fix regressed on Desktop. Keep the helper
+  // that refreshes the lock AND verifies the installed source kind available.
+  const helper = join(ROOT, 'scripts', 'install-profile.mjs')
+  assert.ok(existsSync(helper), 'scripts/install-profile.mjs must exist')
+  for (const name of ['install:desktop', 'install:web', 'verify:desktop']) {
+    assert.match(manifest.scripts[name] || '', /scripts\/install-profile\.mjs/, `npm script ${name} must call the helper`)
+  }
+  const src = readFileSync(helper, 'utf8')
+  assert.match(src, /PLUGIN_SOURCE_KIND/, 'helper must verify the installed v4 source kind')
+  assert.match(src, /pnpm/, 'helper must refresh the profile lockfile through pnpm')
 })
