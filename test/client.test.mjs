@@ -365,4 +365,10 @@ test('the sidebar row seats render the countdown marker for every listed session
   assert.ok(card, 'the hover card carries the same detail while the row icon is hidden')
   assert.match(JSON.stringify(card), /fbc-hover-status/)
   assert.match(JSON.stringify(card), /⏳/)
+
+  // The row's native "done" dot is suppressed while the countdown badge is
+  // present; otherwise the green light and the hourglass contradict each other.
+  assert.match(CLIENT_SRC, /'\[role="treeitem"\]\[data-fbc-waiting\] > span:first-child \{ visibility: hidden; \}'/)
+  assert.match(CLIENT_SRC, /row\.setAttribute\('data-fbc-waiting', ''\)/)
+  assert.match(CLIENT_SRC, /row\.removeAttribute\('data-fbc-waiting'\)/)
 })
