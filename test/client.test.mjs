@@ -295,3 +295,74 @@ test('a snapshot change adopts clean fields but never wipes a field being edited
   assert.equal(findInput(tree, (n) => n.props.type === 'checkbox').props.checked, true,
     'a later snapshot still adopts clean fields')
 })
+
+// --------------------------------------------------- session-row badge seats
+//
+// Regression: a Session counting down to an automatic 「繼續」 looked exactly
+// like a finished one in the sidebar — only the bright green "done" dot, with
+// no way to tell the two apart without opening the Session. The old badge was
+// attached by matching the row's title text, which DSH 0.2 broke because the
+// title is no longer a direct child of the `[role=treeitem]` row. The shipped
+// `sidebar.session.row.trailing` / `.hover` seats now own the marker, so every
+// listed Session (focused or not) can show the countdown.
+
+test('the sidebar row seats render the countdown marker for every listed session', async (t) => {
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  globalThis.setInterval = () => 0
+  globalThis.clearInterval = () => {}
+  t.after(() => {
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  })
+
+  const { exports } = loadBundle()
+  const { ctx, registered } = makeCtx({
+    getState: () => ({
+      version: 'test',
+      config: { enabled: true, continueText: '繼續', retryIntervalsMinutes: [5], capEnabled: true, capHours: 24, cooldownMinutes: 720 },
+      sessions: [
+        { sessionId: 's1', failures: 1, phase: 'counting', remainingMs: 65000, paused: false, heldCount: 0, text: '繼續' },
+        { sessionId: 's2', failures: 0, phase: 'awaiting', remainingMs: null, paused: false, heldCount: 0, text: '繼續' },
+      ],
+    }),
+  })
+  exports.apply(ctx)
+
+  const trailing = registered.find((r) => r.options.name === 'sidebar.session.row.trailing')
+  const hover = registered.find((r) => r.options.name === 'sidebar.session.row.hover')
+  assert.ok(trailing, 'the badge must register into the per-row trailing seat')
+  assert.ok(hover, 'the hover card must repeat the countdown')
+  assert.equal(trailing.options.name, 'sidebar.session.row.trailing')
+  assert.equal(hover.options.name, 'sidebar.session.row.hover')
+
+  // First render wires the poll; the RPC resolves on the next tick.
+  assert.equal(trailing.component({ sessionId: 's1' }), null,
+    'nothing renders before the host state arrives')
+  await TICK()
+  await TICK()
+
+  const counting = trailing.component({ sessionId: 's1' })
+  assert.ok(counting, 'a counting session renders a marker')
+  assert.equal(counting.props.role, 'img')
+  assert.match(counting.props.className, /fbc-session-badge/)
+  assert.doesNotMatch(counting.props.className, /fbc-session-badge-await/)
+  assert.equal(counting.children[0], '⏳')
+  assert.match(counting.props['aria-label'], /正等待自動送出/)
+  assert.match(counting.props['aria-label'], /1:05/)
+  assert.match(counting.props['aria-label'], /#2/)
+
+  // A session outside the fallback wait list renders nothing in its row.
+  assert.equal(trailing.component({ sessionId: 's3' }), null)
+
+  const awaiting = trailing.component({ sessionId: 's2' })
+  assert.ok(awaiting)
+  assert.match(awaiting.props.className, /fbc-session-badge-await/)
+  assert.equal(awaiting.children[0], '✓')
+  assert.match(awaiting.props['aria-label'], /已送出「繼續」/)
+
+  const card = hover.component({ sessionId: 's1' })
+  assert.ok(card, 'the hover card carries the same detail while the row icon is hidden')
+  assert.match(JSON.stringify(card), /fbc-hover-status/)
+  assert.match(JSON.stringify(card), /⏳/)
+})
