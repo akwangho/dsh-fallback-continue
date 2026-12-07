@@ -11,7 +11,7 @@ import * as pure from '../lib/pure.js'
 // ---------------------------------------------------------------- module shape
 
 test('pure module exposes every exported helper', () => {
-  for (const k of ['normalizeConfig', 'intervalFor', 'overCap', 'remainingMs', 'errorTextOf', 'classifyStop', 'capStopText', 'isRateLimited', 'rateLimitedText', 'formatStopTime', 'isUserAuthored', 'boundaryHasContent', 'boundNoticeSummary']) {
+  for (const k of ['normalizeConfig', 'intervalFor', 'overCap', 'remainingMs', 'errorTextOf', 'classifyStop', 'capStopText', 'isRateLimited', 'isContentSafetyRejected', 'contentSafetyStopText', 'rateLimitedText', 'formatStopTime', 'isUserAuthored', 'boundaryHasContent', 'boundNoticeSummary']) {
     assert.equal(typeof pure[k], 'function', `missing ${k}`)
   }
   assert.equal(typeof pure.DEFAULTS, 'object')
@@ -286,6 +286,43 @@ test('isRateLimited is false for non-429 / null errors', () => {
   assert.equal(pure.isRateLimited({}), false)
   assert.equal(pure.isRateLimited({ code: 'AUTH' }), false)
   assert.equal(pure.isRateLimited({ status: 503 }), false)
+})
+
+// ---------------------------------------------------------------- content safety
+
+test('isContentSafetyRejected detects the 422 content-safety screening error', () => {
+  // The exact shape the user saw: the turn's error text carries the status and
+  // the provider's JSON body.
+  assert.equal(pure.isContentSafetyRejected(
+    'This turn failed 422: {"message":"input rejected by content safety screening"}',
+  ), true)
+  assert.equal(pure.isContentSafetyRejected({
+    status: 422,
+    message: 'input rejected by content safety screening',
+  }), true)
+  assert.equal(pure.isContentSafetyRejected({
+    failure: { status: 422, message: 'input rejected by content safety screening' },
+  }), true)
+  assert.equal(pure.isContentSafetyRejected({
+    message: 'This turn failed 422: {"message":"input rejected by content safety screening"}',
+  }), true)
+})
+
+test('isContentSafetyRejected does not treat an ordinary 422 as terminal', () => {
+  assert.equal(pure.isContentSafetyRejected({ status: 422, message: 'unprocessable entity' }), false)
+  assert.equal(pure.isContentSafetyRejected('DeepSeek API error (HTTP 422)'), false)
+  assert.equal(pure.isContentSafetyRejected({ status: 429, message: 'rate limit' }), false)
+  assert.equal(pure.isContentSafetyRejected(null), false)
+  assert.equal(pure.isContentSafetyRejected(undefined), false)
+  assert.equal(pure.isContentSafetyRejected({}), false)
+})
+
+test('contentSafetyStopText says retrying cannot pass and names 422', () => {
+  const s = pure.contentSafetyStopText()
+  assert.match(s, /422/)
+  assert.match(s, /content safety/)
+  assert.match(s, /不再自動重試/)
+  assert.match(s, /失敗狀態/)
 })
 
 // ---------------------------------------------------------------- rateLimitedText

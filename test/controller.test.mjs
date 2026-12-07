@@ -330,6 +330,105 @@ test('the 429-cooldown notice is a format-v4 notice with a bounded summary', asy
   assert.ok(msg.content[0].text.startsWith(msg.source.summary.slice(0, 10)))
 })
 
+// A 422 content-safety rejection is terminal: the provider screens the same
+// 「繼續」 again, so re-arming the loop only burns retries and leaves the
+// session looking "in progress" forever. The turn stays failed; one durable
+// notice explains why the plugin stopped.
+test('a content-safety 422 stops the loop instead of retrying', (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  ctx.emit('session/event', agent.session, {
+    type: 'turn/end',
+    id: 's1',
+    data: {
+      turn: 1,
+      reason: {
+        kind: 'error',
+        error: { status: 422, message: 'input rejected by content safety screening' },
+      },
+    },
+  })
+
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'no countdown is armed')
+  assert.equal(agent.steered.length, 0, 'no 「繼續」 is sent')
+  assert.equal(agent.appended.length, 1, 'one notice explains the stop')
+  const { msg } = agent.appended[0]
+  assert.deepEqual(msg.source.kind, pure.PLUGIN_SOURCE_KIND)
+  assert.equal(msg.source.form, 'notice')
+  assert.match(msg.content[0].text, /422/)
+  assert.match(msg.content[0].text, /content safety/)
+  assert.match(msg.content[0].text, /不再自動重試/)
+
+  // The stopped session stays stopped: a manual retry cannot revive it.
+  ctx.ctrl.retryNow('s1')
+  assert.equal(agent.steered.length, 0)
+  assert.equal(ctx.ctrl.getState().sessions.length, 0)
+})
+
+test('agent/error + turn/end for one content-safety turn write exactly one notice', (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  const error = { status: 422, message: 'input rejected by content safety screening' }
+  ctx.emit('agent/error', { agent, turn: 7, error })
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'the early signal already stops the loop')
+
+  ctx.emit('session/event', agent.session, {
+    type: 'turn/end',
+    id: 's1',
+    data: { turn: 7, reason: { kind: 'error', error } },
+  })
+
+  assert.equal(agent.appended.length, 1, 'the closing turn/end does not duplicate the notice')
+  assert.equal(agent.steered.length, 0)
+})
+
+test('a content-safety agent/error is not undone by a generic closing turn/end', (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  ctx.emit('agent/error', {
+    agent,
+    turn: 9,
+    error: { status: 422, message: 'input rejected by content safety screening' },
+  })
+  // The closing event may only retain a generic message; the terminal turn is
+  // already remembered, so it must not re-arm a fresh countdown.
+  ctx.emit('session/event', agent.session, {
+    type: 'turn/end',
+    id: 's1',
+    data: { turn: 9, reason: { kind: 'error', error: { message: 'This turn failed' } } },
+  })
+
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'the stopped turn stays stopped')
+  assert.equal(agent.appended.length, 1, 'exactly one stop notice')
+  assert.equal(agent.steered.length, 0, 'no 「繼續」 is sent')
+})
+
+test('a plain 422 without a content-safety message still retries', (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  ctx.emit('session/event', agent.session, {
+    type: 'turn/end',
+    id: 's1',
+    data: { turn: 1, reason: { kind: 'error', error: { status: 422, message: 'unprocessable entity' } } },
+  })
+
+  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'an ordinary 422 keeps the normal retry loop')
+  assert.equal(ctx.ctrl.getState().sessions[0].phase, 'counting')
+  assert.equal(agent.appended.length, 0, 'no terminal notice for a retryable failure')
+})
+
 test('「繼續」 is claimed first and alone, then the restored tasks resume in order', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
