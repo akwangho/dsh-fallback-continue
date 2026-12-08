@@ -22,11 +22,12 @@
 - **上限停止記錄**：超過上限停止時，會在該會話的對話記錄中寫入一則通知訊息（⛔ 自動繼續已停止…），讓使用者能看到無人值守循環為何完全停止。
 - **429 限流冷卻**：若最後一次失敗是 API 429（Rate Limit，`code === RATE_LIMIT` 或 HTTP 429），**不停止**，改為固定間隔（`cooldownMinutes`，預設 720 分鐘，可在 UI 設定）送出「繼續」以冷卻；連續 429 維持此間隔，回復正常後自動切回原遞增間隔。進入冷卻時在會話寫入通知（含本次 429 **發生時間**與**預計下次送出時間**）。冷卻期間排隊提示詞同樣被保留。
 - **422 內容安全拒絕直接停止**（1.12.2）：若失敗是模型端以 **422** 拒絕輸入（例如 `input rejected by content safety screening`），重送「繼續」只會被同一道安全檢查再擋一次，因此**不排倒數、不送出「繼續」**，直接讓該會話維持失敗；同時在會話寫入一則停止通知，說明需修改任務或提示內容後手動接手。一般與內容安全無關的 422 仍照常重試。
+- **送出即置頂「最新更新」**（1.12.3）：每次送出「繼續」時，該訊息以使用者身分記錄（`source: { kind: 'user' }`，代表你送出的輸入），因此 DSH 會推進該會話的 `sessionListMetadata.lastPromptAt` 並發出 `api-session/activity`——在「Order by → Last updated（最新更新）」排序下，該會話會**立刻跳到最上方**，重新開啟 DSH 後順序仍然保留。外掛會先把自己的訊息標記為「自己的」，所以這次送出不會被誤判為你手動接管而停止循環；倒數期間的排隊保留也不會把它重複收回。
 - **空轉防護**：保留提示詞期間，driver 偶爾會關閉一個沒有內容的 completed 邊界 turn（排程收斂的副產物）。這種 turn 不算成功——不會重置連續失敗、也不會提前放行保留中的提示詞；只有真正有輸入／輸出的完成才會放行。
 - **持久化**：設定是**一般的 DSH volatile Config**（見下方「設定如何儲存」），重啟 `dsh web` 後仍保留。
 - **保留提示詞的持久性限制**：保留中的提示詞放在外掛的記憶體佇列裡，但保留時間很短——只在「失敗倒數中」到「『繼續』插隊送出」之間；送出後立即歸位，等待中的每一輪也都會在送「繼續」時歸位。正常停止（成功、取消、接管、關閉外掛、`dsh web` 正常重啟）都會即時放回 inbox，不會遺失；僅**程序異常終止**（crash／強制 kill）且恰好在倒數期間，該輪保留佇列才無法回放。
 - **多語 UI**：繁中／簡中／英文（透過 `locale` service）。
-- **Session format v4 訊息**：外掛送出的「繼續」與所有通知訊息都帶有 v4 要求的 producer-owned source（`source: { kind: 'plugin:dsh-plugin-fallback-continue' }`；通知另帶 `form: 'notice'` 與 ≤120 字的 `summary`）。DSH 0.2 的 v4 codec 會**拒絕**舊的 v3 包裝 `{ kind: 'plugin', plugin }`（讀寫皆然），一則這樣的訊息會讓整個 session log 無法持久化；`test/controller.test.mjs` 釘住這個形狀。
+- **Session format v4 訊息**：外掛送出的「繼續」是使用者身分的 v4 訊息（`source: { kind: 'user' }`，見上方「送出即置頂」），通知訊息則帶 producer-owned source（`source: { kind: 'plugin:dsh-plugin-fallback-continue' }`，另帶 `form: 'notice'` 與 ≤120 字的 `summary`）。DSH 0.2 的 v4 codec 會**拒絕**舊的 v3 包裝 `{ kind: 'plugin', plugin }`（讀寫皆然），一則這樣的訊息會讓整個 session log 無法持久化；`test/controller.test.mjs` 釘住這兩個形狀。
 
 ## 可設定項目
 

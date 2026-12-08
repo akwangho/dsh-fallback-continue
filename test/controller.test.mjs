@@ -281,9 +281,12 @@ test('fire steers 「繼續」 first, then restores the queued tasks in order', 
 // v3 source wrapper `{ kind: 'plugin', plugin }` ("format v4 message requires a
 // producer-owned source kind") on both encode and decode — one such message
 // would make the whole session log fail to persist. Everything this plugin
-// injects must therefore name its producer the v4 way: `plugin:<package>`.
+// injects must therefore carry a v4 producer-owned source: notices name
+// themselves `plugin:<package>`; the 「繼續」 steer is user-authored
+// (`{ kind: 'user' }`) because DSH only advances the Session list position for
+// user prompts.
 
-test('the steered 「繼續」 is a session-format-v4 message', async (t) => {
+test('the steered 「繼續」 is a user-authored session-format-v4 message', async (t) => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -297,11 +300,36 @@ test('the steered 「繼續」 is a session-format-v4 message', async (t) => {
   assert.equal(m.role, 'user')
   assert.ok(m.id && typeof m.id === 'string', 'message carries a stable id')
   assert.deepEqual(m.content, [{ type: 'text', text: '繼續' }])
-  // Producer-owned v4 source: names itself as `plugin:<package>`…
-  assert.deepEqual(m.source, { kind: pure.PLUGIN_SOURCE_KIND })
-  assert.equal(m.source.kind, 'plugin:dsh-plugin-fallback-continue')
-  // …and does NOT carry the retired v3 `plugin` wrapper field.
-  assert.equal('plugin' in m.source, false)
+  // 「繼續」 goes out on the user's behalf: DSH advances a Session's list
+  // position ("Last updated") only from user-authored messages, so the steer
+  // must carry the typed-prompt source kind. That is still a valid v4
+  // producer-owned source, and it does NOT use the retired v3 wrapper.
+  assert.deepEqual(m.source, { kind: 'user' })
+  assert.equal('plugin' in m.source, false, 'no retired v3 wrapper field')
+})
+
+test('the plugin\'s own user-authored 「繼續」 does not count as a takeover', async (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+  ctx.ctrl.retryNow('s1')
+
+  // The steer published `agent/inbox/inserted` synchronously; because the
+  // message is user-authored that insert would normally stop the streak as a
+  // takeover. The mark placed before sending must keep it alive.
+  assert.equal(agent.steered.length, 1)
+  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'the streak survives its own send')
+  assert.equal(ctx.ctrl.getState().sessions[0].phase, 'awaiting')
+
+  // The later claim records the same message in the transcript; consuming the
+  // mark must not turn it into a takeover either.
+  const m = agent.steered[0]
+  ctx.emit('session/event', agent.session, { type: 'user/message', data: m })
+  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'the claim is recognized as our own input')
+  assert.equal(ctx.ctrl.getState().sessions[0].phase, 'awaiting')
 })
 
 test('the 429-cooldown notice is a format-v4 notice with a bounded summary', async (t) => {
