@@ -77,11 +77,22 @@ function loadBundle(react) {
 }
 
 // Minimal host services `apply()` injects, capturing slot registrations.
-function makeCtx({ getState }) {
+// `methods` overrides individual `fallbackContinue/*` endpoints; anything else
+// (notably `getState`) falls back to `getState()`.
+function makeCtx({ getState, methods }) {
   const registered = []
   const ctx = {
     get(name) {
-      if (name === 'connection') return { rpc: { call: async () => ({ ok: true, value: getState() }) } }
+      if (name === 'connection') return {
+        rpc: {
+          call: async (_root, endpoint, payload) => {
+            const method = String(endpoint).replace(/^fallbackContinue\//, '')
+            const handler = methods && methods[method]
+            if (handler) return { ok: true, value: await handler((payload && payload.args) || {}) }
+            return { ok: true, value: getState() }
+          },
+        },
+      }
       if (name === 'configForms') return {
         get: () => ({
           subscribe() {},
@@ -371,4 +382,163 @@ test('the sidebar row seats render the countdown marker for every listed session
   assert.match(CLIENT_SRC, /'\[role="treeitem"\]\[data-fbc-waiting\] > span:first-child \{ visibility: hidden; \}'/)
   assert.match(CLIENT_SRC, /row\.setAttribute\('data-fbc-waiting', ''\)/)
   assert.match(CLIENT_SRC, /row\.removeAttribute\('data-fbc-waiting'\)/)
+})
+
+// ------------------------------------------------- held queue (v1.13.0)
+//
+// While the countdown runs the host holds queued prompts out of the agent
+// inbox, so the conversation showed an hourglass and no trace of the queue.
+// The composer dock now brings the queue back where it belongs and lets the
+// user edit a prompt without stopping the streak.
+
+const findNode = (tree, match) => {
+  const walk = (node) => {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = walk(child)
+        if (hit) return hit
+      }
+      return null
+    }
+    if (node == null || typeof node !== 'object') return null
+    if (match(node)) return node
+    for (const child of node.children || []) {
+      const hit = walk(child)
+      if (hit) return hit
+    }
+    return null
+  }
+  return walk(tree)
+}
+
+test('the composer dock lists held prompts and edits them in place', async (t) => {
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  globalThis.setInterval = () => 0
+  globalThis.clearInterval = () => {}
+  t.after(() => {
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  })
+
+  const React = makeStatefulReact()
+  const { exports } = loadBundle(React)
+
+  let held = [
+    { id: 'm1', text: 'queued one', attachments: false },
+    { id: 'm2', text: 'queued two', attachments: true },
+  ]
+  const calls = []
+  const { ctx, registered } = makeCtx({
+    getState: () => ({
+      version: 'test',
+      config: { enabled: true, continueText: '繼續', retryIntervalsMinutes: [5], capEnabled: true, capHours: 24, cooldownMinutes: 720 },
+      sessions: [{ sessionId: 's1', failures: 0, phase: 'counting', remainingMs: 65000, paused: false, heldCount: held.length, heldVersion: 1, text: '繼續' }],
+    }),
+    methods: {
+      getHeld: async (args) => {
+        calls.push(['getHeld', args])
+        return { ok: true, messages: held }
+      },
+      editHeld: async (args) => {
+        calls.push(['editHeld', args])
+        held = held.map((m) => (m.id === args.messageId ? { ...m, text: args.text } : m))
+        return { ok: true, messages: held }
+      },
+    },
+  })
+  exports.apply(ctx)
+
+  const dock = registered.find((r) => r.options.name === 'conversation.composer.dock')
+  assert.ok(dock, 'the held queue registers above the composer')
+  assert.equal(dock.options.name, 'conversation.composer.dock')
+
+  // First render wires the poll; the RPC resolves on the next tick. The second
+  // render sees the host state (heldCount > 0) and asks for the held texts, so
+  // one more tick is needed before they can be rendered.
+  React.beginRender()
+  dock.component({ sessionId: 's1' })
+  await TICK()
+  await TICK()
+  React.beginRender()
+  dock.component({ sessionId: 's1' })
+  await TICK()
+  await TICK()
+
+  React.beginRender()
+  let tree = dock.component({ sessionId: 's1' })
+  assert.ok(tree, 'the dock renders while prompts are held')
+  assert.match(JSON.stringify(tree), /排隊提示詞/)
+  assert.match(JSON.stringify(tree), /queued one/)
+  assert.match(JSON.stringify(tree), /queued two/)
+  assert.match(JSON.stringify(tree), /含附件/)
+  assert.ok(calls.some((c) => c[0] === 'getHeld' && c[1].sessionId === 's1'))
+
+  // Open the editor for the first prompt.
+  const editButton = findNode(tree, (n) => n.type === 'button' && n.children[0] === '編輯')
+  assert.ok(editButton, 'each held prompt offers an edit button')
+  React.beginRender()
+  editButton.props.onClick()
+  React.beginRender()
+  tree = dock.component({ sessionId: 's1' })
+  const textarea = findNode(tree, (n) => n.type === 'textarea')
+  assert.ok(textarea, 'editing a prompt shows a textarea')
+  assert.equal(textarea.props.value, 'queued one')
+
+  React.beginRender()
+  textarea.props.onChange({ target: { value: 'queued one (edited)' } })
+  React.beginRender()
+  tree = dock.component({ sessionId: 's1' })
+  const saveButton = findNode(tree, (n) => n.type === 'button' && n.children[0] === '儲存')
+  assert.ok(saveButton, 'the editor offers Save')
+
+  React.beginRender()
+  saveButton.props.onClick()
+  await TICK()
+  await TICK()
+
+  const editCall = calls.find((c) => c[0] === 'editHeld')
+  assert.deepEqual(editCall[1], { sessionId: 's1', messageId: 'm1', text: 'queued one (edited)' })
+
+  React.beginRender()
+  tree = dock.component({ sessionId: 's1' })
+  assert.match(JSON.stringify(tree), /queued one \(edited\)/, 'the edited text is shown')
+})
+
+test('the floating pill advertises how many prompts are held back', async (t) => {
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  globalThis.setInterval = () => 0
+  globalThis.clearInterval = () => {}
+  t.after(() => {
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  })
+
+  const { exports } = loadBundle()
+  const { ctx, registered } = makeCtx({
+    getState: () => ({
+      version: 'test',
+      config: { enabled: true, continueText: '繼續', retryIntervalsMinutes: [5], capEnabled: true, capHours: 24, cooldownMinutes: 720 },
+      sessions: [{ sessionId: 's1', failures: 0, phase: 'counting', remainingMs: 65000, paused: false, heldCount: 2, heldVersion: 3, text: '繼續' }],
+    }),
+    methods: {
+      getHeld: async () => ({ ok: true, messages: [] }),
+    },
+  })
+  exports.apply(ctx)
+  const pill = registered.find((r) => r.options.id === 'fallback-continue-pill')
+  const useSessions = (selector) => selector({
+    byId: { s1: { id: 's1', retainedBy: { mainView: 1 } } },
+  })
+
+  pill.component({ useSessions })
+  await TICK()
+  await TICK()
+  const tree = pill.component({ useSessions })
+  assert.ok(tree)
+  const text = JSON.stringify(tree)
+  assert.match(text, /⏳/)
+  assert.match(text, /📝 2 排隊/)
+  assert.match(text, /fbc-pill-queue/)
 })

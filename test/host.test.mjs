@@ -215,6 +215,44 @@ test('isUserAuthored recognizes typed user messages only', () => {
   assert.equal(pure.isUserAuthored(null), false)
 })
 
+// ------------------------------------------------------------ queued prompts
+
+test('messageTextOf concatenates text parts and ignores attachments', () => {
+  assert.equal(pure.messageTextOf(null), '')
+  assert.equal(pure.messageTextOf({}), '')
+  assert.equal(pure.messageTextOf({ content: 'not-an-array' }), '')
+  assert.equal(pure.messageTextOf({ content: [
+    { type: 'text', text: 'first' },
+    { type: 'image', url: 'x' },
+    { type: 'text', text: 'second' },
+  ] }), 'first\nsecond')
+})
+
+test('messageHasAttachments reports non-text content only', () => {
+  assert.equal(pure.messageHasAttachments({ content: [{ type: 'text', text: 'x' }] }), false)
+  assert.equal(pure.messageHasAttachments({ content: [{ type: 'image' }] }), true)
+  assert.equal(pure.messageHasAttachments({ content: [{ type: 'text', text: 'x' }, { type: 'file' }] }), true)
+  assert.equal(pure.messageHasAttachments(null), false)
+})
+
+test('replaceMessageText edits the text in place and preserves attachments', () => {
+  const message = { content: [{ type: 'image', url: 'a' }, { type: 'text', text: 'old' }, { type: 'text', text: 'extra' }] }
+  assert.equal(pure.replaceMessageText(message, 'new'), true)
+  assert.deepEqual(message.content, [{ type: 'image', url: 'a' }, { type: 'text', text: 'new' }])
+  assert.equal(pure.messageTextOf(message), 'new')
+
+  const noText = { content: [{ type: 'image' }] }
+  assert.equal(pure.replaceMessageText(noText, 'added'), true)
+  assert.deepEqual(noText.content, [{ type: 'text', text: 'added' }, { type: 'image' }])
+
+  const empty = {}
+  assert.equal(pure.replaceMessageText(empty, 'hi'), true)
+  assert.deepEqual(empty.content, [{ type: 'text', text: 'hi' }])
+
+  assert.equal(pure.replaceMessageText(null, 'x'), false)
+  assert.equal(pure.replaceMessageText('nope', 'x'), false)
+})
+
 // ----------------------------------------------------------- boundNoticeSummary
 
 test('boundNoticeSummary mirrors DSH boundContextSummary (120-char bound)', () => {

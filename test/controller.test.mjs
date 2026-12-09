@@ -247,6 +247,116 @@ test('arming the streak sweeps already-queued prompts out of the inbox', async (
   assert.equal(st.heldCount, 2, 'both prompts held (snapshot iteration must not skip)')
 })
 
+// -------------------------------------------------- inspecting/editing the hold
+
+test('held prompts are exposed to the UI and can be edited in place', async (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  const q1 = makeMsg('queued 1')
+  const q2 = makeMsg('queued 2')
+  agent.inbox.nextTurn.push(q1, q2)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+
+  const before = ctx.ctrl.getState().sessions[0]
+  assert.equal(before.heldCount, 2)
+  assert.equal(typeof before.heldVersion, 'number')
+
+  const held = ctx.ctrl.getHeld('s1')
+  assert.deepEqual(held.messages, [
+    { id: q1.id, text: 'queued 1', attachments: false },
+    { id: q2.id, text: 'queued 2', attachments: false },
+  ])
+
+  const edited = ctx.ctrl.editHeld('s1', q1.id, 'queued 1 (edited)')
+  assert.equal(edited.ok, true)
+  assert.equal(edited.messages[0].text, 'queued 1 (edited)')
+  // Editing is queue maintenance, not a takeover: the countdown keeps running
+  // with the same hold list.
+  const after = ctx.ctrl.getState().sessions[0]
+  assert.equal(after.phase, 'counting')
+  assert.equal(after.heldCount, 2)
+  assert.ok(after.heldVersion > before.heldVersion, 'the UI is told to refetch')
+
+  // The edited text is what gets re-queued behind 「繼續」. The edit replaces
+  // the held object (a store may have frozen the original), keeping its id.
+  ctx.ctrl.retryNow('s1')
+  assert.equal(agent.steered.length, 1)
+  assert.equal(agent.steered[0].content[0].text, '繼續')
+  assert.equal(agent.inbox.nextTurn.length, 2)
+  assert.equal(agent.inbox.nextTurn[0].id, q1.id)
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'queued 1 (edited)')
+  assert.equal(agent.inbox.nextTurn[1], q2)
+})
+
+test('editing a held prompt works even when the message object is frozen', async (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  // DSH deep-freezes messages at a turn boundary; the held object may still
+  // carry that brand. Editing must copy, not mutate, or it would throw.
+  const q = makeMsg('frozen')
+  Object.freeze(q.content[0])
+  Object.freeze(q.content)
+  Object.freeze(q)
+  agent.inbox.nextTurn.push(q)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+
+  const result = ctx.ctrl.editHeld('s1', q.id, 'thawed')
+  assert.equal(result.ok, true)
+  assert.equal(result.messages[0].text, 'thawed')
+
+  ctx.ctrl.retryNow('s1')
+  assert.equal(agent.inbox.nextTurn[0].id, q.id)
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'thawed')
+})
+
+test('editing a held prompt rejects empty text unless it still has an attachment', async (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  const textOnly = makeMsg('text only')
+  const withAttachment = {
+    id: 'm-attachment',
+    role: 'user',
+    content: [{ type: 'image', url: 'dsh://img/1' }],
+  }
+  agent.inbox.nextTurn.push(textOnly, withAttachment)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+
+  const empty = ctx.ctrl.editHeld('s1', textOnly.id, '   ')
+  assert.equal(empty.ok, false)
+  assert.equal(empty.error.code, 'empty')
+  assert.equal(textOnly.content[0].text, 'text only', 'a rejected edit changes nothing')
+
+  const attachmentOnly = ctx.ctrl.editHeld('s1', withAttachment.id, '')
+  assert.equal(attachmentOnly.ok, true)
+  assert.equal(attachmentOnly.messages[1].attachments, true)
+
+  assert.equal(ctx.ctrl.getHeld('nope').messages.length, 0, 'an unknown session has no held prompts')
+  assert.equal(ctx.ctrl.editHeld('s1', 'missing', 'x').ok, false)
+})
+
+test('editing after the hold was released reports not-held', async (t) => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  t.after(() => ctx.dispose())
+
+  const q = makeMsg('queued')
+  agent.inbox.nextTurn.push(q)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+  ctx.ctrl.retryNow('s1') // releases the hold, phase -> awaiting
+  assert.equal(ctx.ctrl.getHeld('s1').messages.length, 0)
+  assert.equal(ctx.ctrl.editHeld('s1', q.id, 'too late').ok, false)
+})
+
 // ---------------------------------------------------------------- firing
 
 test('fire steers 「繼續」 first, then restores the queued tasks in order', async () => {
