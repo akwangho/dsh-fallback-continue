@@ -6,9 +6,10 @@
 //   - a message TYPED by the user during the streak is an explicit takeover:
 //     the streak stops, held prompts are released, and the typed message
 //     runs — it is never swallowed silently;
-//   - 「繼續」 is steered with the queue empty, then the held prompts go right
-//     back behind it (FIFO, original order) — they do not wait for the streak
-//     to end, so queued work never looks like it vanished;
+//   - 「繼續」 is steered with the queue empty; the held prompts stay held while
+//     its result is pending and are restored (FIFO, original order) only once
+//     it SUCCEEDS — so queued work never runs ahead of a task that has not
+//     resumed, and never looks like it vanished;
 //   - a real completed turn (and never a content-less completed boundary)
 //     releases anything still held;
 //   - a blocked turn re-arms the streak (no wedge) and an aborted turn stops
@@ -280,11 +281,15 @@ test('held prompts are exposed to the UI and can be edited in place', async (t) 
   assert.equal(after.heldCount, 2)
   assert.ok(after.heldVersion > before.heldVersion, 'the UI is told to refetch')
 
-  // The edited text is what gets re-queued behind 「繼續」. The edit replaces
-  // the held object (a store may have frozen the original), keeping its id.
+  // The edited text is what gets re-queued once 「繼續」 succeeds. The edit
+  // replaces the held object (a store may have frozen the original), keeping
+  // its id.
   ctx.ctrl.retryNow('s1')
   assert.equal(agent.steered.length, 1)
   assert.equal(agent.steered[0].content[0].text, '繼續')
+  assert.equal(agent.inbox.nextTurn.length, 0, 'the queue stays held while awaiting the result')
+
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 4 } }))
   assert.equal(agent.inbox.nextTurn.length, 2)
   assert.equal(agent.inbox.nextTurn[0].id, q1.id)
   assert.equal(agent.inbox.nextTurn[0].content[0].text, 'queued 1 (edited)')
@@ -311,6 +316,8 @@ test('editing a held prompt works even when the message object is frozen', async
   assert.equal(result.messages[0].text, 'thawed')
 
   ctx.ctrl.retryNow('s1')
+  assert.equal(agent.inbox.nextTurn.length, 0, 'the queue stays held while awaiting the result')
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 2 } }))
   assert.equal(agent.inbox.nextTurn[0].id, q.id)
   assert.equal(agent.inbox.nextTurn[0].content[0].text, 'thawed')
 })
@@ -343,7 +350,7 @@ test('editing a held prompt rejects empty text unless it still has an attachment
   assert.equal(ctx.ctrl.editHeld('s1', 'missing', 'x').ok, false)
 })
 
-test('editing after the hold was released reports not-held', async (t) => {
+test('the hold survives sending 「繼續」 and only ends when it succeeds', async (t) => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -352,14 +359,24 @@ test('editing after the hold was released reports not-held', async (t) => {
   const q = makeMsg('queued')
   agent.inbox.nextTurn.push(q)
   ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
-  ctx.ctrl.retryNow('s1') // releases the hold, phase -> awaiting
+  ctx.ctrl.retryNow('s1') // 「繼續」 sent, phase -> awaiting
+  // Sending 「繼續」 does NOT release the queue any more: the interrupted task
+  // has not resumed yet, so the queued prompt stays held (and editable).
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1)
+  assert.equal(agent.inbox.nextTurn.length, 0)
+  assert.deepEqual(ctx.ctrl.getHeld('s1').messages.map((m) => m.text), ['queued'])
+  assert.equal(ctx.ctrl.editHeld('s1', q.id, 'same task, clarified').ok, true)
+
+  // Once 「繼續」 succeeds the hold is over and the queue is re-queued.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 3 } }))
   assert.equal(ctx.ctrl.getHeld('s1').messages.length, 0)
   assert.equal(ctx.ctrl.editHeld('s1', q.id, 'too late').ok, false)
+  assert.equal(agent.inbox.nextTurn[0].content[0].text, 'same task, clarified')
 })
 
 // ---------------------------------------------------------------- firing
 
-test('fire steers 「繼續」 first, then restores the queued tasks in order', async () => {
+test('fire steers 「繼續」 alone and keeps the queued tasks held until it succeeds', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -375,18 +392,38 @@ test('fire steers 「繼續」 first, then restores the queued tasks in order', 
   ctx.ctrl.retryNow('s1')
   assert.equal(agent.steered.length, 1)
   assert.equal(agent.steered[0].content[0].text, '繼續')
-  // 「繼續」 lives in next-step, which the driver claims BEFORE next-turn, so the
-  // held tasks can go straight back to the queue behind it — in their original
-  // order — instead of vanishing until the streak ends.
   assert.deepEqual(agent.inbox.nextStep, [agent.steered[0]], '「繼續」 is the priority input')
-  assert.deepEqual(agent.inbox.nextTurn, [a, b], 'queued tasks restored FIFO behind 「繼續」')
-  assert.deepEqual(agent.followed, [a, b], 'restored via followup, in order')
+  // Sending 「繼續」 only queues the retry — the task has not resumed yet, so the
+  // held tasks stay out of the inbox instead of being claimed right behind it.
+  assert.deepEqual(agent.inbox.nextTurn, [], 'queued tasks stay held while awaiting the result')
+  assert.deepEqual(agent.followed, [], 'nothing is re-queued at send time')
   assert.equal(ctx.ctrl.getState().sessions[0].phase, 'awaiting')
-  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 0, 'nothing stays hidden in memory')
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 2, 'the queue is still held')
+
+  // 「繼續」 succeeded (a completed turn with content): the queue comes back,
+  // in its original order, for the turns after it.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 7 } }))
+  assert.deepEqual(agent.followed, [a, b], 'restored via followup, in order')
+  assert.deepEqual(agent.inbox.nextTurn, [a, b], 'queued tasks restored FIFO')
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'the streak is done')
+})
+
+test('a new streak never stashes the in-flight 「繼續」 it steered', async () => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+  ctx.ctrl.retryNow('s1') // 「繼續」 sits in next-step, not yet claimed
+
+  // Another failure while that steer is still pending: the new streak holds
+  // the queue again, but must never sweep 「繼續」 itself out of next-step —
+  // it IS the retry, and re-holding it would duplicate the send.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'error'))
+  assert.deepEqual(agent.inbox.nextStep.map((m) => m.content[0].text), ['繼續'])
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 0)
 })
 
 // ------------------------------------------------------- session format v4
-//
 // DSH 0.2+ writes session logs in format v4, whose codec REFUSES the retired
 // v3 source wrapper `{ kind: 'plugin', plugin }` ("format v4 message requires a
 // producer-owned source kind") on both encode and decode — one such message
@@ -567,7 +604,7 @@ test('a plain 422 without a content-safety message still retries', (t) => {
   assert.equal(agent.appended.length, 0, 'no terminal notice for a retryable failure')
 })
 
-test('「繼續」 is claimed first and alone, then the restored tasks resume in order', async () => {
+test('「繼續」 is claimed first and alone; the held tasks resume only after it succeeds', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -576,7 +613,7 @@ test('「繼續」 is claimed first and alone, then the restored tasks resume in
 
   // An idle driver wakes INSIDE steer() and synchronously claims at the turn
   // boundary (all of next-step, then one next-turn — harness claim() order)
-  // BEFORE fire() restores the held queue. Capture what was claimable then.
+  // BEFORE fire() returns. Capture what was claimable then.
   const steer = agent.steer
   let claimedAtSteer = null
   agent.steer = (m) => {
@@ -591,12 +628,16 @@ test('「繼續」 is claimed first and alone, then the restored tasks resume in
   // The held tasks were still out of the inbox when the driver woke, so
   // 「繼續」 was the only thing claimable — nothing rides along ahead of it.
   assert.deepEqual(claimedAtSteer.map((m) => m.content[0].text), ['繼續'])
-  // …and they are back in the queue, in original order, for the turns after it.
+  assert.equal(agent.inbox.nextTurn.length, 0, 'and nothing is queued behind it yet')
+
+  // The continue turn succeeded: now the held tasks are back, in original
+  // order, for the turns after it.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 6 } }))
   assert.deepEqual(agent.inbox.nextTurn.map((m) => m.content[0].text), ['queued A', 'queued B'])
-  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 0, 'nothing stays hidden in memory')
+  assert.equal(ctx.ctrl.getState().sessions.length, 0)
 })
 
-test('queued tasks survive the whole continue cycle and run FIFO (real claim model)', async () => {
+test('queued tasks survive the whole continue cycle and run FIFO after it succeeds', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -612,7 +653,7 @@ test('queued tasks survive the whole continue cycle and run FIFO (real claim mod
     return batch
   }
   // An idle driver wakes synchronously inside steer() and claims before
-  // fire() restores the held queue.
+  // fire() returns.
   const steer = agent.steer
   const steeredBatch = []
   agent.steer = (m) => {
@@ -622,6 +663,11 @@ test('queued tasks survive the whole continue cycle and run FIFO (real claim mod
 
   ctx.ctrl.retryNow('s1')
   assert.deepEqual(steeredBatch[0].map((m) => m.content[0].text), ['繼續'], '「繼續」 is claimed alone')
+  assert.deepEqual(agent.inbox.nextTurn, [], 'the held tasks are still held while awaiting')
+
+  // The continue turn succeeded (content in the turn boundary): the queue is
+  // restored, still in its original order.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 3 } }))
   assert.deepEqual(agent.inbox.nextTurn, [a, b], 'both queued tasks are back, in original order')
 
   // Each following turn claims the next queued task, one per turn, FIFO — and
@@ -633,7 +679,7 @@ test('queued tasks survive the whole continue cycle and run FIFO (real claim mod
   assert.deepEqual(second.map((m) => m.content[0].text), ['queued B'])
   ctx.emit('session/event', agent.session, { type: 'user/message', data: second[0] })
 
-  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'the streak survives the whole restored queue')
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'no streak is revived by the restored queue')
   assert.equal(agent.inbox.nextTurn.length, 0, 'nothing is left behind or duplicated')
 })
 
@@ -648,7 +694,9 @@ test('a mixed nextStep/nextTurn hold is restored in original claim order', async
 
   ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
   ctx.ctrl.retryNow('s1')
+  assert.equal(agent.inbox.nextTurn.length, 0, 'nothing is released at send time')
 
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 1 } }))
   assert.deepEqual(
     agent.inbox.nextTurn.map((m) => m.content[0].text),
     ['steered user', 'queued user'],
@@ -656,39 +704,30 @@ test('a mixed nextStep/nextTurn hold is restored in original claim order', async
   )
 })
 
-test('restoring the queue after 「繼續」 is not a takeover (streak survives)', async () => {
+test('a restored queue prompt claimed during a later streak is not a takeover', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
   // A USER-typed task queued before the failure: releaseHeld re-inserts it
   // via followup, and the durable inbox publishes `agent/inbox/inserted`
-  // synchronously. Without the restore guard that insert reads as a fresh
-  // takeover and kills the streak right after every 「繼續」.
+  // synchronously. The restore mark must survive until the claim, or that
+  // claim (or the insert) would read as a fresh takeover.
   const a = makeMsg('queued A')
   agent.inbox.nextTurn.push(a)
   ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
   ctx.ctrl.retryNow('s1')
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1, 'still held while awaiting')
 
-  const st = ctx.ctrl.getState().sessions[0]
-  assert.ok(st, 'the streak must survive restoring its own queue')
-  assert.equal(st.phase, 'awaiting')
-  assert.equal(st.heldCount, 0)
+  // 「繼續」 succeeded → the queued prompt comes back to the inbox.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 2 } }))
   assert.deepEqual(agent.inbox.nextTurn, [a], 'task is back in the queue, in order')
-})
 
-test('a restored task claimed later runs without killing the streak', async () => {
-  const ctx = makeCtrl()
-  const agent = makeAgent('s1', ctx)
-  ctx.agentMap.set('s1', agent)
-  const a = makeMsg('queued A')
-  agent.inbox.nextTurn.push(a)
-  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
-  ctx.ctrl.retryNow('s1') // 「繼續」 steered; A restored to next-turn
-
-  // The driver claims A at a later turn boundary and appends it to the log.
+  // Before the driver claims it, a NEW failure arms a new streak. Claiming the
+  // restored (user-authored) prompt is queue maintenance, not the human
+  // taking the wheel.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 3, 'error'))
   ctx.emit('session/event', agent.session, { type: 'user/message', data: a })
-  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'old queued work running is not a takeover')
-  assert.equal(ctx.ctrl.getState().sessions[0].phase, 'awaiting')
+  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'the new streak survives the restored claim')
 
   // Contrast: a genuinely fresh user message on the transcript still stops it.
   ctx.emit('session/event', agent.session, { type: 'user/message', data: { id: 'fresh', source: { kind: 'user' } } })
@@ -850,7 +889,7 @@ test('a message the inbox refuses to remove is not double-held', async () => {
   assert.deepEqual(agent.inbox.nextTurn, [q], 'the message stays pending, not copied')
 })
 
-test('a held prompt whose restore fails is retried at the next release point', async () => {
+test('a held prompt whose restore fails is retried instead of being lost', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -858,21 +897,22 @@ test('a held prompt whose restore fails is retried at the next release point', a
   agent.inbox.nextTurn.push(q)
   ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
 
-  // First re-insert fails (transient): the prompt must stay held, not vanish.
+  // First re-insert fails (transient): the prompt must stay pending, not vanish.
   const followup = agent.followup
   let failNext = true
   agent.followup = (m) => {
     if (failNext) { failNext = false; throw new Error('transient send failure') }
     followup(m)
   }
-  ctx.ctrl.retryNow('s1')
-  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1, 'failed restore stays held')
-  assert.deepEqual(agent.followed, [])
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 1 } }))
+  assert.deepEqual(agent.followed, [], 'the first release attempt failed')
+  assert.deepEqual(agent.inbox.nextTurn, [])
 
-  // The next exit (cancel) retries and succeeds — input is never lost.
-  ctx.ctrl.cancel('s1')
-  assert.deepEqual(agent.followed, [q], 'retried restore re-queues the prompt')
+  // The stopped streak keeps retrying briefly, so the prompt is not stranded.
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  assert.deepEqual(agent.followed, [q], 'the retry re-queues the prompt')
   assert.deepEqual(agent.inbox.nextTurn, [q])
+  ctx.dispose()
 })
 
 test('a burst of restores past the id cap evicts the oldest, not the whole set', async () => {
@@ -883,11 +923,15 @@ test('a burst of restores past the id cap evicts the oldest, not the whole set',
   for (let i = 0; i < 257; i++) msgs.push(makeMsg('q' + i))
   agent.inbox.nextTurn.push(...msgs)
   ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error')) // hold all 257
-  ctx.ctrl.retryNow('s1') // restore all 257 -> the restored-id set hits its cap
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 1 } })) // release all 257 -> the restored-id set hits its cap
 
-  // The second-oldest id must still be recognized as our own restore. A
-  // wholesale clear of the id set would have forgotten it and read this claim
-  // as a fresh user takeover.
+  // A later streak must still recognize the second-oldest id as our own
+  // restore. A wholesale clear of the id set would have forgotten it and read
+  // this claim as a fresh user takeover. (The re-armed streak also holds the
+  // whole queue again — a restored prompt is still the user's queue.)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 3, 'error'))
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 257, 'the new streak holds the queue again')
+  assert.equal(agent.inbox.nextTurn.length, 0)
   ctx.emit('session/event', agent.session, { type: 'user/message', data: msgs[1] })
   assert.equal(ctx.ctrl.getState().sessions.length, 1, 'streak survives a burst restore')
 })
