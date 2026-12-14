@@ -1,11 +1,13 @@
 // dsh-plugin-fallback-continue — controller unit tests (node:test).
 //
 // Covers the queued-prompt holding behavior:
-//   - prompts already queued when the streak arms (or source-less ones
-//     landing later) are stashed, never claimed ahead of 「繼續」;
-//   - a message TYPED by the user during the streak is an explicit takeover:
-//     the streak stops, held prompts are released, and the typed message
-//     runs — it is never swallowed silently;
+//   - prompts already queued when the streak arms (or any queued prompt
+//     landing later, including user-authored followups) are stashed, never
+//     claimed ahead of 「繼續」;
+//   - only an explicit STEER (the prompt RPC's `steer` mode, landing in
+//     next-step) is a takeover: the streak stops, held prompts are released,
+//     and the steered message runs. A normal Enter while the agent is busy is
+//     a queued followup, so it waits for 「繼續」 like the rest of the queue;
 //   - 「繼續」 is steered with the queue empty; the held prompts stay held while
 //     its result is pending and are restored (FIFO, original order) only once
 //     it SUCCEEDS — so queued work never runs ahead of a task that has not
@@ -14,8 +16,9 @@
 //     releases anything still held;
 //   - a blocked turn re-arms the streak (no wedge) and an aborted turn stops
 //     the loop;
-//   - any other exit (cancel, user takeover, disable, ...) still releases
-//     them so user input is never lost, while archive keeps them dropped.
+//   - any other exit (cancel, steer takeover, pause takeover, disable, ...)
+//     still releases held prompts so user input is never lost, while archive
+//     keeps them dropped.
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -34,9 +37,9 @@ function makeMsg(text, kind = 'user') {
   }
 }
 
-// A message with no `source` at all (untyped/programmatic origin): the only
-// kind the insert-time hold still stashes, since a typed user message is now
-// treated as an explicit takeover.
+// A message with no `source` at all (untyped/programmatic origin). Both these
+// and ordinary user followups are queued work held by the insert listener; an
+// explicit steer is the only insert that takes over.
 function makeNoSourceMsg(text) {
   return {
     id: 'm0-' + text + '-' + Math.floor(Math.random() * 1e9).toString(36),
@@ -162,7 +165,7 @@ test('boundaryHasContent: real work counts as content, empty boundary does not',
 
 // ---------------------------------------------------------------- holding
 
-test('a message typed while counting takes over: streak stops, message runs', async () => {
+test('a user prompt queued while counting is held, never run before 「繼續」', async () => {
   const ctx = makeCtrl()
   const agent = makeAgent('s1', ctx)
   ctx.agentMap.set('s1', agent)
@@ -173,18 +176,72 @@ test('a message typed while counting takes over: streak stops, message runs', as
   ctx.emit('agent/inbox/inserted', { agent, message: old })
   assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1)
 
-  // The prompt RPC inserts the typed message into the inbox BEFORE the
-  // inserted event fires — model it exactly like the real harness.
-  const typed = makeMsg('I will take it from here')
-  agent.inbox.nextTurn.push(typed)
-  ctx.emit('agent/inbox/inserted', { agent, message: typed })
+  // A normal Enter while busy is a followup into next-turn. The prompt RPC
+  // inserts it into the inbox BEFORE the inserted event fires — model it
+  // exactly like the real harness, including a late landing after the streak
+  // armed. It must be held like any queued prompt, not treated as a takeover:
+  // the client may still have believed the failed turn was running.
+  const typed = makeMsg('queued while the failure was landing')
+  agent.followup(typed)
 
-  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'user takeover stops the streak')
-  // The typed message stays claimable (runs first), and the previously held
-  // prompt is re-queued behind it — never swallowed, never lost.
-  assert.deepEqual(agent.inbox.nextTurn, [typed, old])
+  assert.equal(ctx.ctrl.getState().sessions.length, 1, 'the streak keeps counting')
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 2, 'the followup joins the hold queue')
+  assert.deepEqual(agent.inbox.nextTurn, [], 'it cannot be claimed ahead of 「繼續」')
+  assert.deepEqual(agent.followed, [typed], 'the only followup is the prompt RPC insertion')
+  assert.equal(agent.steered.length, 0, 'no 「繼續」 is sent yet')
+})
+
+test('an explicit steer takes over: streak stops, held prompts are released', async () => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error')) // arm streak
+  const old = makeNoSourceMsg('old queued')
+  ctx.emit('agent/inbox/inserted', { agent, message: old })
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1)
+
+  // steer mode: the prompt RPC inserts into next-step (not next-turn).
+  const steered = makeMsg('I will take it from here')
+  agent.steer(steered)
+
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'a steer stops the streak')
+  assert.deepEqual(agent.inbox.nextStep, [steered], 'the steered message stays claimable')
+  assert.deepEqual(agent.inbox.nextTurn, [old], 'the previously held prompt is re-queued')
   assert.deepEqual(agent.followed, [old], 'held prompts are released on takeover')
-  assert.equal(agent.steered.length, 0)
+})
+
+test('regression: a late user followup during the countdown cannot preempt 「繼續」', async () => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+
+  // The failed turn has already armed a countdown.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 5, 'error'))
+
+  // The prompt RPC lands only AFTER the failure (its admission was still in
+  // flight while the client believed the turn was busy). DSH inserts it as an
+  // ordinary followup into next-turn.
+  const late = makeMsg('1. do the next thing')
+  agent.followup(late)
+  const st = ctx.ctrl.getState().sessions[0]
+  assert.equal(st.phase, 'counting', 'the streak keeps counting')
+  assert.equal(st.heldCount, 1, 'the late prompt is queued behind 「繼續」')
+
+  // The followup's wake opened an empty turn; its content-less completed
+  // boundary must not release the hold.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 6, 'completed'))
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1)
+  assert.deepEqual(agent.inbox.nextTurn, [])
+
+  // 「繼續」 is the only input steered; the late prompt stays held.
+  ctx.ctrl.retryNow('s1')
+  assert.deepEqual(agent.steered.map((m) => m.content[0].text), ['繼續'])
+  assert.deepEqual(agent.inbox.nextTurn, [])
+
+  // Once 「繼續」 succeeds, the late prompt is restored in order.
+  ctx.emit('session/event', agent.session, turnEnd('s1', 7, 'completed', { usage: { totalTokens: 4 } }))
+  assert.deepEqual(agent.inbox.nextTurn, [late])
 })
 
 test('a message typed while paused also takes over (pause = manual mode)', async () => {
@@ -710,8 +767,8 @@ test('a restored queue prompt claimed during a later streak is not a takeover', 
   ctx.agentMap.set('s1', agent)
   // A USER-typed task queued before the failure: releaseHeld re-inserts it
   // via followup, and the durable inbox publishes `agent/inbox/inserted`
-  // synchronously. The restore mark must survive until the claim, or that
-  // claim (or the insert) would read as a fresh takeover.
+  // synchronously. The restore mark must survive until the claim, or the
+  // insert would stash the queue prompt right back into the hold list.
   const a = makeMsg('queued A')
   agent.inbox.nextTurn.push(a)
   ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
@@ -729,9 +786,11 @@ test('a restored queue prompt claimed during a later streak is not a takeover', 
   ctx.emit('session/event', agent.session, { type: 'user/message', data: a })
   assert.equal(ctx.ctrl.getState().sessions.length, 1, 'the new streak survives the restored claim')
 
-  // Contrast: a genuinely fresh user message on the transcript still stops it.
-  ctx.emit('session/event', agent.session, { type: 'user/message', data: { id: 'fresh', source: { kind: 'user' } } })
-  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'a fresh typed message is still a takeover')
+  // Contrast: an explicit steer during the new streak is still a takeover.
+  const steered = makeMsg('take over')
+  agent.steer(steered)
+  assert.equal(ctx.ctrl.getState().sessions.length, 0, 'an explicit steer still stops the streak')
+  assert.deepEqual(agent.inbox.nextTurn, [a], 'the held queue is released to the inbox')
 })
 
 test('failure while awaiting escalates and keeps holding', async () => {
@@ -797,13 +856,14 @@ test('cancel / user takeover / disable release held prompts; archive drops them'
   assert.equal(agent.followed.length, 1, 'cancel re-queues the prompt')
   assert.equal(ctx.ctrl.getState().sessions.length, 0)
 
-  // user takeover (a user message resets the loop)
+  // user takeover (an explicit steer stops the loop and releases the queue)
   ctx = makeCtrl()
   agent = makeAgent('s2', ctx)
   ctx.agentMap.set('s2', agent)
   ctx.emit('session/event', agent.session, turnEnd('s2', 1, 'error'))
   ctx.emit('agent/inbox/inserted', { agent, message: makeNoSourceMsg('q') })
-  ctx.emit('session/event', agent.session, { type: 'user/message', data: { id: 'u1', source: { kind: 'user' } } })
+  agent.steer(makeMsg('take over'))
+  assert.equal(ctx.ctrl.getState().sessions.length, 0)
   assert.equal(agent.followed.length, 1)
 
   // disable from the settings page
@@ -887,6 +947,29 @@ test('a message the inbox refuses to remove is not double-held', async () => {
   const st = ctx.ctrl.getState().sessions[0]
   assert.equal(st.heldCount, 0, 'nothing is held when the inbox kept the message')
   assert.deepEqual(agent.inbox.nextTurn, [q], 'the message stays pending, not copied')
+})
+
+test('a held prompt re-inserted by the driver is not double-held', async () => {
+  const ctx = makeCtrl()
+  const agent = makeAgent('s1', ctx)
+  ctx.agentMap.set('s1', agent)
+  const q = makeMsg('queued')
+  agent.inbox.nextTurn.push(q)
+  ctx.emit('session/event', agent.session, turnEnd('s1', 1, 'error'))
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1)
+
+  // A pre-step failure calls returnClaims(), which durably prepends
+  // `claim.pending` back to next-turn and publishes inserted again. Removal
+  // and stashing are idempotent, so the prompt is not held twice (which would
+  // later try to re-queue a duplicate id and be dropped).
+  agent.inbox.nextTurn.push(q)
+  ctx.emit('agent/inbox/inserted', { agent, message: q })
+  assert.equal(ctx.ctrl.getState().sessions[0].heldCount, 1, 'still one held copy')
+  assert.deepEqual(agent.inbox.nextTurn, [], 'the re-insert is removed again')
+
+  ctx.emit('session/event', agent.session, turnEnd('s1', 2, 'completed', { usage: { totalTokens: 1 } }))
+  assert.deepEqual(agent.followed, [q], 'released exactly once')
+  assert.deepEqual(agent.inbox.nextTurn, [q])
 })
 
 test('a held prompt whose restore fails is retried instead of being lost', async () => {
